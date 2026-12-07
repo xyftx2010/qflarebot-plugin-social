@@ -118,7 +118,7 @@ export function formatContextTranscript(messages: readonly ContextMessage[]): st
   if (messages.length === 0) return '（近期暂无群聊记录）'
   return messages
     .map((m) => {
-      const prefix = m.role === 'assistant' ? `[我]` : `[${m.speakerName}(${m.speakerKey})]`
+      const prefix = m.role === 'assistant' ? '[我]' : `[${m.speakerName}]`
       const quote = m.quoteSummary ? `（引用：“${m.quoteSummary}”）` : ''
       const img = m.imageSummary ? ` [图意：${m.imageSummary}]` : ''
       return `${prefix}${quote}: ${m.text}${img}`

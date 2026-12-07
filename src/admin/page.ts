@@ -311,9 +311,10 @@ export const ADMIN_PAGE_HTML = `<!doctype html>
       }
       document.getElementById('summary').textContent =
         '对话模型：' + data.config.modelAlias +
+        ' · /问 深度思考：' + (data.config.askModelAlias || '(自动匹配)') +
         ' · 视觉模型：' + data.config.visionModelAlias +
         ' · 默认模式：' + data.config.defaultMode +
-        ' · @让渡Agent：' + (data.config.yieldAtToAgent ? '开' : '关')
+        ' · 内置预设人格：' + (data.config.useBuiltinPersonas ? '开' : '关（仅自定义+蒸馏）')
       document.getElementById('mm-summary').textContent =
         '图片理解：' + (data.config.enableVision ? '开（限 ' + data.config.visionRateLimitPerMinute + '次/分）' : '关') +
         ' · 智能表情包：' + (data.config.enableMemeReply ? '开（概率 ' + data.config.memeSendProbability + ' / 重复冷却 ' + data.config.memeRepeatCooldownSeconds + '秒）' : '关') +

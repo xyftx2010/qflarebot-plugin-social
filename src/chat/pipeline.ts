@@ -107,6 +107,8 @@ export interface PipelineOptions {
   fetchImpl?: typeof fetch
   /** 显式命令（如 /ask）强制触发并进入 Full Agent */
   forceReply?: boolean
+  /** /ask（/问）深度思考模式：优先调用 DeepSeek V4Pro / reasoning 模型并放宽输出与超时预算 */
+  askMode?: boolean
   /** 显式文本覆盖（例如 /ask 去掉命令前缀后的正文） */
   overrideText?: string
   /** 仅单元测试用：等待后台落库完成再返回，线上走 ctx.waitUntil 避免阻塞回复 */
@@ -128,6 +130,69 @@ export interface PipelineOutcome {
   channel?: AgentChannel
   escalated?: boolean
   candidateToolCount?: number
+  modelAlias?: string
+}
+
+export interface ResolvedAskModel {
+  alias?: string
+  matchedBy: 'configured' | 'auto-deepseek-v4pro' | 'auto-deepseek-reasoning' | 'fallback'
+}
+
+/**
+ * 为 /ask（/问）解析深度思考模型别名：
+ * 1. 优先使用配置项 ask_model_alias；
+ * 2. 留空时自动在「LLM 接口」已注册模型中优先匹配 DeepSeek V4Pro（其次 DeepSeek reasoning/reasoner）；
+ * 3. 若均未配置则平滑回退到常规对话模型。
+ */
+export async function resolveAskModelAlias(
+  config: SocialConfig,
+  llm: LLMService,
+): Promise<ResolvedAskModel> {
+  const configured = (config.ask_model_alias ?? '').trim()
+  if (configured) {
+    return { alias: configured, matchedBy: 'configured' }
+  }
+
+  try {
+    const models = await llm.listModels()
+    if (Array.isArray(models) && models.length > 0) {
+      const scoreModel = (m: { alias: string; provider: string; model: string; capabilities: string[] }): number => {
+        const hay = `${m.alias} ${m.provider} ${m.model}`.toLowerCase()
+        const hasReasoning = m.capabilities.includes('reasoning')
+        const isDeepSeek = hay.includes('deepseek')
+        const isV4 = /\bv4\b|v4[-_]?pro|deepseek[-_/]?v4/.test(hay)
+        const isPro = /\bpro\b|v4[-_]?pro/.test(hay)
+        const isThinkName = /reasoner|think|r1/.test(hay)
+
+        if (isDeepSeek && isV4 && isPro) return hasReasoning ? 100 : 95
+        if (/v4[-_]?pro/.test(hay)) return hasReasoning ? 92 : 88
+        if (isDeepSeek && isV4) return hasReasoning ? 85 : 80
+        if (isDeepSeek && (hasReasoning || isThinkName)) return hasReasoning ? 70 : 65
+        return 0
+      }
+
+      let best: { alias: string; score: number } | null = null
+      for (const m of models) {
+        const score = scoreModel(m)
+        if (score > 0 && (!best || score > best.score)) {
+          best = { alias: m.alias, score }
+        }
+      }
+      if (best) {
+        return {
+          alias: best.alias,
+          matchedBy: best.score >= 80 ? 'auto-deepseek-v4pro' : 'auto-deepseek-reasoning',
+        }
+      }
+    }
+  } catch {
+    // listModels 不可用时安全回退
+  }
+
+  return {
+    alias: config.model_alias.trim() || undefined,
+    matchedBy: 'fallback',
+  }
 }
 
 function resolveConversationId(session: Session): string {
@@ -308,7 +373,12 @@ export async function handleGroupChatEvent(
 
   const startedAt = Date.now()
   const now = (opts.now ?? Date.now)()
-  const sharedDeadline = startedAt + Math.max(6_000, ctx.config.agent_budget_ms || 18_000)
+  const isAskMode = Boolean(opts.askMode)
+  const sharedDeadline =
+    startedAt +
+    (isAskMode
+      ? Math.max(8_000, Math.min(28_000, ctx.config.ask_timeout_ms || 22_000))
+      : Math.max(6_000, ctx.config.agent_budget_ms || 18_000))
   await ensureSchema(ctx.db, ctx.logger)
 
   const conversationId = resolveConversationId(session)
@@ -446,7 +516,21 @@ export async function handleGroupChatEvent(
   const priorContext = userMsg ? freshContext.slice(0, -1) : freshContext
   const userText = (opts.overrideText ?? extractReadableText(session)).trim()
   const relevantMemories = selectRelevantMemories(snapshot.memories, `${userText} ${visionTagsText}`, 10)
-  const voicePromptHint = buildVoicePromptDirective(effectiveVoice)
+  const voicePromptHint = isAskMode ? '' : buildVoicePromptDirective(effectiveVoice)
+
+  const askModelResolved = isAskMode ? await resolveAskModelAlias(ctx.config, llm) : null
+  const activeModelAlias = isAskMode
+    ? askModelResolved?.alias
+    : ctx.config.model_alias.trim() || undefined
+  const activeMaxTokens = isAskMode
+    ? Math.max(256, ctx.config.ask_max_output_tokens || 2048)
+    : ctx.config.max_output_tokens
+  const activeTimeoutMs = isAskMode
+    ? Math.max(5_000, Math.min(28_000, ctx.config.ask_timeout_ms || 22_000))
+    : ctx.config.llm_timeout_ms
+  const activeTemperature = isAskMode
+    ? Math.min(ctx.config.temperature, 0.6)
+    : ctx.config.temperature
 
   // 自适应三通道意图路由（零额外 LLM 请求）
   const intent = analyzeMessageIntent({
@@ -471,6 +555,7 @@ export async function handleGroupChatEvent(
   })
 
   const canEscalate =
+    !isAskMode &&
     activeChannel === 'fast' &&
     ctx.config.enable_agent_tools &&
     ctx.config.adaptive_agent_enabled &&
@@ -495,27 +580,46 @@ export async function handleGroupChatEvent(
       : ''
 
   const baseSystemParts = [
-    buildSocialSystemPrompt(persona, relevantMemories, session.botName),
+    buildSocialSystemPrompt(persona, relevantMemories, session.botName, {
+      hasStyleProfile: Boolean(compiledStyle?.enabled),
+      askMode: isAskMode,
+      hasTools: dynamicSelection.definitions.length > 0 || canEscalate,
+    }),
     compiledStyle?.promptBlock ?? '',
     voicePromptHint,
     voiceStyleHint,
     ...promptFragments.map((f) => f.fragment),
   ].filter(Boolean)
 
-  const transcript = formatContextTranscript(freshContext)
   const currentSpeaker = resolveSpeakerName(session)
-
-  const promptSections: string[] = [
-    isGroup ? '以下是当前 QQ 群的近期聊天片段：' : '以下是最近的私聊对话片段：',
-    transcript,
-  ]
+  const promptSections: string[] = []
+  if (isAskMode) {
+    if (priorContext.length > 0) {
+      promptSections.push(
+        isGroup ? '近期群聊背景（仅在问题相关时参考）：' : '近期私聊背景（仅在问题相关时参考）：',
+        formatContextTranscript(priorContext.slice(-8)),
+        '',
+      )
+    }
+    promptSections.push(`「${currentSpeaker}」向你提问：${userText}`)
+  } else {
+    if (priorContext.length > 0) {
+      promptSections.push(
+        isGroup ? '刚才的群聊上下文：' : '刚才的对话上下文：',
+        formatContextTranscript(priorContext),
+        '',
+      )
+    }
+    const latestQuote = session.quote?.content?.trim()
+    const quotePart = latestQuote ? `（引用：“${truncateText(latestQuote, 80)}”）` : ''
+    promptSections.push(`最新消息 [${currentSpeaker}]${quotePart}: ${userText || '[发送了图片]'}`)
+  }
   if (visionSummary) {
-    promptSections.push('', '本条消息涉及的图片内容解析：', visionSummary)
+    promptSections.push('', '本条消息附带的图片内容：', visionSummary)
   }
   if (visionNotes.length > 0 && !visionSummary) {
-    promptSections.push('', `图片读取备注：${visionNotes.join('；')}（如果看不到图就自然接文字话题，不要硬编图片内容）`)
+    promptSections.push('', `图片读取备注：${visionNotes.join('；')}（看不到图就直接按文字聊，别硬编）`)
   }
-  promptSections.push('', `请结合语境自然回应最新一条来自「${currentSpeaker}」的消息，只输出回复正文。`)
   const userPromptContent = promptSections.join('\n')
 
   const buildMessages = (withEscalationHint: boolean): LLMChatMessage[] => {
@@ -546,6 +650,11 @@ export async function handleGroupChatEvent(
       channel: activeChannel,
       toolDefs: dynamicSelection.definitions,
       externalDiscovered,
+      modelAlias: activeModelAlias,
+      maxOutputTokens: activeMaxTokens,
+      timeoutMs: activeTimeoutMs,
+      temperature: activeTemperature,
+      askMode: isAskMode,
       maxSteps: maxStepsForChannel,
       deadlineMs: sharedDeadline,
       now,
@@ -636,11 +745,19 @@ export async function handleGroupChatEvent(
       }
     }
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err)
     ctx.logger.warn('Social Agent LLM 执行失败，已静默降级', {
       conversationId,
       channel: activeChannel,
-      error: err instanceof Error ? err.message : String(err),
+      askMode: isAskMode,
+      modelAlias: activeModelAlias ?? '(default)',
+      error: errMsg,
     })
+    if (isAskMode) {
+      await session
+        .reply('深度思考超时或模型暂时不可用，请稍后再试或检查 /问 深度思考模型配置。')
+        .catch(() => false)
+    }
     const bg = runPostPersist(ctx, session, state, mmState, settings, {
       now,
       stateDirty,
@@ -658,6 +775,7 @@ export async function handleGroupChatEvent(
       channel: activeChannel,
       escalated,
       candidateToolCount,
+      modelAlias: activeModelAlias,
     }
   }
 
@@ -684,6 +802,9 @@ export async function handleGroupChatEvent(
   }
 
   if (!replyText && agentResult.artifacts.length === 0) {
+    if (isAskMode) {
+      await session.reply('深度思考没有生成有效正文（可能思考过长被截断），可以把问题拆小一点再问我。').catch(() => false)
+    }
     const bg = runPostPersist(ctx, session, state, mmState, settings, {
       now,
       stateDirty,
@@ -704,6 +825,7 @@ export async function handleGroupChatEvent(
       channel: activeChannel,
       escalated,
       candidateToolCount,
+      modelAlias: activeModelAlias,
     }
   }
 
@@ -775,9 +897,9 @@ export async function handleGroupChatEvent(
     }
   }
 
-  // 1. 原生语音回复路径（与文字/表情包互斥，不重复发送）
+  // 1. 原生语音回复路径（与文字/表情包互斥，不重复发送；/ask 深度问答默认走纯文本，避免长回答被强行截断或转语音）
   let voiceLog: Omit<VoiceLogRecord, 'id'> | undefined
-  if (effectiveVoice.enabled && replyText) {
+  if (!isAskMode && effectiveVoice.enabled && replyText) {
     const sentToday =
       effectiveVoice.dailyLimit > 0 ? await countGroupVoiceSentToday(ctx.db, conversationId, now) : 0
     const voiceDecision = decideVoiceReply({
@@ -947,7 +1069,7 @@ export async function handleGroupChatEvent(
   let chosenMemeId: string | undefined
   let outgoing: OutgoingMessage = replyText
 
-  if (!voiceLog && ctx.config.enable_meme_reply && mmState) {
+  if (!isAskMode && !voiceLog && ctx.config.enable_meme_reply && mmState) {
     const candidates = await listAvailableMemesForGroup(
       ctx.db,
       conversationId,
@@ -1071,5 +1193,6 @@ export async function handleGroupChatEvent(
     channel: activeChannel,
     escalated,
     candidateToolCount,
+    modelAlias: activeModelAlias,
   }
 }

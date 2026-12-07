@@ -137,10 +137,20 @@ export interface SocialConfig {
   model_alias: string
   /** 独立视觉模型别名；留空时回退到 model_alias / LLM 默认模型 */
   vision_model_alias: string
+  /** /ask（/问）深度思考专用模型别名（例如 deepseek-v4-pro）；留空时优先自动匹配 DeepSeek V4Pro / reasoning 模型 */
+  ask_model_alias: string
+  /** /ask（/问）深度思考最大输出 Token（需覆盖思维链与正文） */
+  ask_max_output_tokens: number
+  /** /ask（/问）深度思考超时时间（毫秒） */
+  ask_timeout_ms: number
   /** 默认群发言模式：auto 智能插话 / at 仅@回复 / off 关闭 */
   default_mode: SocialMode
-  /** 默认绑定人格 ID */
+  /** 默认绑定人格 ID（留空时自动优先使用自定义人格或群聊蒸馏） */
   default_persona: string
+  /** 是否启用内置模板人格（lively/witty/warm）；默认关闭，仅使用自定义人格 + 群聊蒸馏 */
+  use_builtin_personas: boolean
+  /** 直接输入的自定义人格提示词（最简配置入口；配合群聊蒸馏共同生效） */
+  custom_persona_prompt: string
   /**
    * 同群共装 qflarebot-plugin-agent 时，是否将 @机器人 消息让渡给 Agent 处理，
    * 避免与 Agent 重复调用模型和重复回复。

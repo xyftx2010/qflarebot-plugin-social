@@ -59,7 +59,6 @@ export async function runStyleLabComparison(opts: {
   ])
 
   const persona = resolvePersona(ctx.config, groupSettings)
-  const basePrompt = buildSocialSystemPrompt(persona, [])
 
   const retrieved = profile
     ? await retrieveGroupStyleContext({
@@ -96,6 +95,9 @@ export async function runStyleLabComparison(opts: {
           })
         : { promptBlock: '', estimatedTokens: 0, voiceMoodHint: '' }
 
+    const basePrompt = buildSocialSystemPrompt(persona, [], undefined, {
+      hasStyleProfile: Boolean(compiled.promptBlock),
+    })
     const sysPrompt = compiled.promptBlock ? `${basePrompt}\n\n${compiled.promptBlock}` : basePrompt
     const userMsg = testContext.trim()
       ? `近期群聊片段：\n${testContext.trim()}\n\n群友最新发言：${testMessage.trim()}\n请自然接话（仅输出回复正文）。`

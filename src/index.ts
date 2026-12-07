@@ -35,7 +35,7 @@ import {
   searchMemesByQuery,
   updateMemeRecord,
 } from './meme/store.js'
-import { handleGroupChatEvent } from './chat/pipeline.js'
+import { handleGroupChatEvent, resolveAskModelAlias } from './chat/pipeline.js'
 import { createSocialService, createSocialTools } from './chat/tools.js'
 import { createAdminRoutes } from './admin/routes.js'
 import { generateTestToneWavBase64 } from './voice/probe.js'
@@ -43,8 +43,8 @@ import { cascadeDeleteCorpusAndInvalidate, runScheduledStyleLearning } from './l
 import { getLearningGroupSettings, getPublishedStyleProfile } from './store/learning-db.js'
 
 const HELP_TEXT = [
-  '拟人群聊（social v0.11.0 · 独立 Social Agent）命令：',
-  '/ask <问题>（/问）— 直接向 Social Agent 提问（支持工具调用）',
+  '拟人群聊（social v0.12.0 · 独立 Social Agent）命令：',
+  '/ask <问题>（/问）— 调用深度思考模型向机器人提问（支持工具调用）',
   '/social status — 查看本群状态、权限、模型用量与多模态/语音诊断',
   '/social tools — 查看当前启用的内置工具与外部插件工具白名单（群管理员）',
   '/social persona [名称|off] — 查看/切换本群人格（群管理员）',
@@ -122,13 +122,13 @@ export default definePlugin<SocialConfig>({
   commands: {
     ask: {
       aliases: ['问'],
-      description: '向Social Agent提问',
+      description: '深度思考问答（支持V4Pro）',
       usage: '/ask <问题>',
       scenes: ['group', 'c2c'],
       async handler({ session, ctx, argText }) {
         const text = argText.trim()
-        if (!text) return '用法：/ask <你的问题>'
-        await handleGroupChatEvent(session, ctx, { forceReply: true, overrideText: text })
+        if (!text) return '用法：/ask <你的问题>（或 /问 <你的问题>）'
+        await handleGroupChatEvent(session, ctx, { forceReply: true, askMode: true, overrideText: text })
         return undefined
       },
     },
@@ -173,11 +173,28 @@ export default definePlugin<SocialConfig>({
 
         const configuredAlias = (ctx.config.model_alias ?? '').trim()
         let llmStatus = '正常'
+        let askLlmStatus = '跟随对话模型'
         let visionStatus = ctx.config.enable_vision ? '待检查' : '已关闭'
         try {
           const llm = ctx.service<LLMService>('llm')
           const resolved = await llm.resolve(configuredAlias || undefined)
           llmStatus = `正常（${resolved.alias}）`
+          const askResolved = await resolveAskModelAlias(ctx.config, llm)
+          try {
+            const askModel = await llm.resolve(askResolved.alias)
+            const tag =
+              askResolved.matchedBy === 'configured'
+                ? '已配置'
+                : askResolved.matchedBy === 'auto-deepseek-v4pro'
+                  ? '自动匹配 V4Pro'
+                  : askResolved.matchedBy === 'auto-deepseek-reasoning'
+                    ? '自动匹配深度思考'
+                    : '回退对话模型'
+            askLlmStatus = `正常（${askModel.alias} · ${tag}）`
+          } catch (askErr) {
+            const askMsg = askErr instanceof Error ? askErr.message : String(askErr)
+            askLlmStatus = `不可用（配置别名：${askResolved.alias || '默认'}；原因：${askMsg}）`
+          }
           if (ctx.config.enable_vision) {
             const vAlias = resolveVisionModelAlias(ctx.config)
             const vResolved = await llm.resolve(vAlias)
@@ -188,6 +205,7 @@ export default definePlugin<SocialConfig>({
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           llmStatus = `不可用（配置别名：${configuredAlias || '默认'}；原因：${msg}）`
+          askLlmStatus = '不可用'
           if (ctx.config.enable_vision) visionStatus = '不可用'
         }
 
@@ -237,6 +255,7 @@ export default definePlugin<SocialConfig>({
           `- 可用表情包：${memes.length} 张（智能发图：${ctx.config.enable_meme_reply ? '开' : '关'}）`,
           `- AI 语音互动：${voiceLine}`,
           `- 对话模型：${llmStatus}`,
+          `- 深度问答（/问）：${askLlmStatus}`,
           `- 图片理解：${visionStatus}`,
           `- 今日模型用量：${llmUsageLine}`,
           `- 多模态统计：${todayLine}`,

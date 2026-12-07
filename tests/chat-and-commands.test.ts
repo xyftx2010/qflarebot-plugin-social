@@ -40,7 +40,7 @@ describe('chat pipeline, commands, tools & admin routes', () => {
     const db = createSqliteTestDB()
     const { llm, chat } = createMockLlm('火锅必须安排毛肚和鸭肠！')
     const ctxOpts = {
-      config: { ...defaultConfig, cooldown_seconds: 30 },
+      config: { ...defaultConfig, call_names: '小Q', cooldown_seconds: 30 },
       db,
       services: { llm },
     }
@@ -96,25 +96,35 @@ describe('chat pipeline, commands, tools & admin routes', () => {
       listPrompts: async () => [],
     }
     const ctxOpts = {
-      config: defaultConfig,
+      config: {
+        ...defaultConfig,
+        custom_personas: [
+          {
+            id: 'cyber-cat',
+            name: '赛博猫娘',
+            description: '只用自定义人格测试',
+            systemPrompt: '你是群里嘴毒心软的赛博猫娘，说话干脆利落。',
+          },
+        ],
+      },
       db,
       services: { llm, agent },
     }
     const ctx = createMockContext(plugin, ctxOpts)
 
-    // 群管理员切换人格并同步到 Agent
-    const personaSession = await runCommand(plugin, 'social persona', 'witty', {
+    // 群管理员切换自定义人格并同步到 Agent
+    const personaSession = await runCommand(plugin, 'social persona', 'cyber-cat', {
       session: { scene: 'group', targetId: 'grp-200', memberRole: 'admin' },
       ctx: ctxOpts,
     })
-    expect(String(personaSession.replies[0])).toContain('幽默吐槽役')
+    expect(String(personaSession.replies[0])).toContain('赛博猫娘')
 
     const syncSession = await runCommand(plugin, 'social sync', '', {
       session: { scene: 'group', targetId: 'grp-200', memberRole: 'admin' },
       ctx: ctxOpts,
     })
     expect(registerPrompt).toHaveBeenCalledTimes(1)
-    expect(String(syncSession.replies[0])).toContain('幽默吐槽役')
+    expect(String(syncSession.replies[0])).toContain('赛博猫娘')
 
     // 群管理员添加记忆，然后用 v5 service 工具验证群级隔离查询
     const addMemSession = await runCommand(plugin, 'social memory', 'add 周五晚上八点一起打排位', {
@@ -155,8 +165,13 @@ describe('chat pipeline, commands, tools & admin routes', () => {
       authenticated: true,
     })
     expect(res.status).toBe(200)
-    const json = (await res.json()) as { ok: boolean; personas: unknown[] }
+    const json = (await res.json()) as {
+      ok: boolean
+      config: { useBuiltinPersonas: boolean; askModelAlias: string }
+      personas: Array<{ id: string }>
+    }
     expect(json.ok).toBe(true)
-    expect(json.personas.length).toBeGreaterThanOrEqual(3)
+    expect(json.config.useBuiltinPersonas).toBe(false)
+    expect(json.personas.map((p) => p.id)).toEqual(['distilled'])
   })
 })

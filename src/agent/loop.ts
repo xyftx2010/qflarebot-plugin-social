@@ -19,6 +19,16 @@ export interface AgentLoopInput {
   channel: AgentChannel
   toolDefs: LLMToolDefinition[]
   externalDiscovered: DiscoveredExternalTools | null
+  /** 可选覆盖模型别名（如 /ask 深度思考模式使用 DeepSeek V4Pro） */
+  modelAlias?: string
+  /** 可选覆盖最大输出 Token */
+  maxOutputTokens?: number
+  /** 可选覆盖单次请求超时（毫秒） */
+  timeoutMs?: number
+  /** 可选覆盖生成温度 */
+  temperature?: number
+  /** 是否处于 /ask 深度思考模式 */
+  askMode?: boolean
   maxSteps?: number
   deadlineMs?: number
   now: number
@@ -67,13 +77,17 @@ const DSML_PARAM_RE =
 const XML_TOOL_CALL_RE = /<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/gi
 const ANY_LEAKED_MARKUP_RE =
   /<\s*\/?\s*[|｜\s]*DSML[|｜\s]*[^>]*>|<tool_call>[\s\S]*?<\/tool_call>|<function_calls>[\s\S]*?<\/function_calls>/gi
+const THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/gi
+const UNCLOSED_THINK_RE = /^\s*<think>[\s\S]*$/i
 
 /**
- * 清理模型在纯文本中意外泄漏的 DeepSeek DSML / XML 工具调用标记，防止原样发到 QQ 群。
+ * 清理模型在纯文本中意外泄漏的 DeepSeek DSML / XML 工具调用标记及 <think> 思考过程，防止原样发到 QQ 群。
  */
 export function sanitizeLeakedToolMarkup(raw: string): string {
   if (!raw) return ''
   return raw
+    .replace(THINK_BLOCK_RE, '')
+    .replace(UNCLOSED_THINK_RE, '')
     .replace(DSML_BLOCK_RE, '')
     .replace(DSML_INVOKE_RE, '')
     .replace(XML_TOOL_CALL_RE, '')
@@ -154,7 +168,10 @@ export function parseLeakedToolCalls(raw: string, stepIndex = 0): { calls: LLMTo
 export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLoopOutput> {
   const { ctx, llm, conversationId, channel, toolDefs, externalDiscovered, now } = input
   const fetchImpl = input.fetchImpl ?? globalThis.fetch
-  const model = ctx.config.model_alias.trim() || undefined
+  const model = (input.modelAlias !== undefined ? input.modelAlias : ctx.config.model_alias).trim() || undefined
+  const effectiveMaxTokens = Math.max(32, Math.floor(input.maxOutputTokens ?? ctx.config.max_output_tokens))
+  const effectiveTimeoutMs = Math.max(3_000, Math.floor(input.timeoutMs ?? ctx.config.llm_timeout_ms))
+  const effectiveTemp = input.temperature ?? ctx.config.temperature
 
   const usage = { runs: 0, toolCalls: 0, toolFailures: 0, inputTokens: 0, outputTokens: 0 }
   const toolLogs: Array<Omit<ToolExecutionLog, 'id'>> = []
@@ -163,12 +180,12 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
 
   // Fast Chat 快通道：零工具 Schema，单次调用
   if (channel === 'fast' || toolDefs.length === 0) {
-    const timeoutMs = Math.max(3_000, Math.min(ctx.config.llm_timeout_ms, deadline - Date.now()))
+    const timeoutMs = Math.max(3_000, Math.min(effectiveTimeoutMs, deadline - Date.now()))
     const res = await llm.chat({
       model,
       messages: input.messages,
-      temperature: ctx.config.temperature,
-      max_tokens: ctx.config.max_output_tokens,
+      temperature: effectiveTemp,
+      max_tokens: effectiveMaxTokens,
       timeout_ms: timeoutMs,
     })
     usage.runs += 1
@@ -203,9 +220,9 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
       messages: history,
       tools: toolDefs,
       tool_choice: 'auto',
-      temperature: ctx.config.temperature,
-      max_tokens: Math.max(ctx.config.max_output_tokens, 260),
-      timeout_ms: Math.min(ctx.config.llm_timeout_ms, remainingMs),
+      temperature: effectiveTemp,
+      max_tokens: Math.max(effectiveMaxTokens, 260),
+      timeout_ms: Math.min(effectiveTimeoutMs, remainingMs),
     })
     usage.runs += 1
     usage.inputTokens += res.usage?.input_tokens ?? 0
@@ -374,16 +391,17 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
     ...history,
     {
       role: 'user',
-      content:
-        '[系统提示] 工具查询阶段已结束，请不要再调用任何工具，也不要输出任何 DSML、XML、JSON 或工具调用标记；请直接根据已有信息用自然口语回复群友。',
+      content: input.askMode
+        ? '[系统提示] 工具查询阶段已结束，请不要再调用任何工具，也不要输出任何 DSML、XML 或工具调用标记；请直接结合已有信息给出清晰、准确的回答。'
+        : '[系统提示] 工具查询阶段已结束，请不要再调用任何工具，也不要输出任何 DSML、XML、JSON 或工具调用标记；请直接根据已有信息用自然口语回复群友。',
     },
   ]
-  const finalTimeout = Math.max(4_000, Math.min(ctx.config.llm_timeout_ms, deadline - Date.now() + 4_000))
+  const finalTimeout = Math.max(4_000, Math.min(effectiveTimeoutMs, deadline - Date.now() + 4_000))
   const finalRes = await llm.chat({
     model,
     messages: finalMessages,
-    temperature: ctx.config.temperature,
-    max_tokens: ctx.config.max_output_tokens,
+    temperature: effectiveTemp,
+    max_tokens: effectiveMaxTokens,
     timeout_ms: finalTimeout,
   })
   usage.runs += 1

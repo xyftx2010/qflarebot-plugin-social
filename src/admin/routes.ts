@@ -200,9 +200,12 @@ export function createAdminRoutes(): Route<SocialConfig>[] {
           ok: true,
           config: {
             modelAlias: ctx.config.model_alias || '(默认模型)',
+            askModelAlias: ctx.config.ask_model_alias || '(自动匹配 DeepSeek V4Pro / 回退对话模型)',
             visionModelAlias: ctx.config.vision_model_alias || '(跟随对话模型)',
             defaultMode: ctx.config.default_mode,
             defaultPersona: ctx.config.default_persona,
+            useBuiltinPersonas: ctx.config.use_builtin_personas,
+            hasCustomPersonaPrompt: Boolean((ctx.config.custom_persona_prompt ?? '').trim()),
             yieldAtToAgent: ctx.config.yield_at_to_agent,
             enableMemory: ctx.config.enable_memory,
             memoryTtlDays: ctx.config.memory_ttl_days,

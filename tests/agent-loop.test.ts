@@ -95,7 +95,7 @@ describe('V0.11.0 Social Agent Engine: fast chat, ReAct loop, core.tools, dedup 
     }
 
     const ctx = createMockContext(plugin, {
-      config: { ...defaultConfig, cooldown_seconds: 0, enable_meme_reply: false, enable_agent_tools: true },
+      config: { ...defaultConfig, call_names: '小Q', cooldown_seconds: 0, enable_meme_reply: false, enable_agent_tools: true },
       db,
       services: { llm, [CORE_TOOLS_SERVICE]: coreTools },
     })
