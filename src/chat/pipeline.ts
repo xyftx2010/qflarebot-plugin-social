@@ -10,6 +10,7 @@ import type {
   ReplyStyle,
   RoutingLogRecord,
   SocialConfig,
+  T2IService,
   ToolExecutionLog,
   VoiceLogRecord,
 } from '../types.js'
@@ -80,6 +81,12 @@ import { analyzeMessageIntent } from '../agent/intent-router.js'
 import { buildAvailableToolCatalog, selectDynamicTools } from '../agent/tool-selector.js'
 import { buildEscalationPromptHint, parseEscalationDirective } from '../agent/escalation.js'
 import { runSocialAgentLoop } from '../agent/loop.js'
+import {
+  defangLinksForQQ,
+  formatMarkdownForQQ,
+  renderMarkdownToCardHtml,
+  shouldRenderAskCard,
+} from '../format/markdown.js'
 
 /** 进程内轻量事件去重表，防止并发重试或重复投递导致重复回复 */
 const recentHandledIds = new Set<string>()
@@ -131,6 +138,7 @@ export interface PipelineOutcome {
   escalated?: boolean
   candidateToolCount?: number
   modelAlias?: string
+  renderedAsCard?: boolean
 }
 
 export interface ResolvedAskModel {
@@ -425,10 +433,13 @@ export async function handleGroupChatEvent(
   const startedAt = Date.now()
   const now = (opts.now ?? Date.now)()
   const isAskMode = Boolean(opts.askMode)
+  /** 严格守在 QQ / Workers 30s 事件硬窗内，留足最后发信时间避免被中途掐断无响应 */
+  const eventSafeDeadline = startedAt + 25_000
+  const askTimeoutMs = Math.max(5_000, Math.min(20_000, ctx.config.ask_timeout_ms || 18_000))
   const sharedDeadline =
     startedAt +
     (isAskMode
-      ? Math.max(8_000, Math.min(28_000, ctx.config.ask_timeout_ms || 24_000))
+      ? askTimeoutMs
       : Math.max(6_000, ctx.config.agent_budget_ms || 18_000))
   await ensureSchema(ctx.db, ctx.logger)
 
@@ -582,7 +593,7 @@ export async function handleGroupChatEvent(
     : ctx.config.max_output_tokens
   const askMaxReplyChars = Math.min(4000, Math.max(300, Math.floor(ctx.config.ask_max_reply_chars || 1500)))
   const activeTimeoutMs = isAskMode
-    ? Math.max(5_000, Math.min(28_000, ctx.config.ask_timeout_ms || 24_000))
+    ? askTimeoutMs
     : ctx.config.llm_timeout_ms
   const activeTemperature = isAskMode
     ? Math.min(ctx.config.temperature, 0.6)
@@ -816,21 +827,23 @@ export async function handleGroupChatEvent(
     })
 
     // /ask 深度思考自动降级自愈：
-    // 若首次调用因上游不支持 reasoning_effort / 工具组合 / 别名异常而快速失败（耗时 < 16s），
-    // 自动降级为不带 reasoning_effort 与工具的常规 Flash 直答重试一次，避免无谓失败。
+    // 若首次调用因上游不支持 reasoning_effort / 工具组合 / 别名异常而快速失败（耗时 < 13s），
+    // 自动降级为不带 reasoning_effort 与工具的常规 Flash 直答重试一次，并严格守在 25s 安全线内。
     const elapsedMs = Date.now() - startedAt
     const chatAlias = ctx.config.model_alias.trim() || undefined
     const isModelMissingErr = /not found|unknown model|no model|alias|不存在|未找到/i.test(errMsg)
     const fallbackModel = isModelMissingErr && activeModelAlias !== chatAlias ? chatAlias : activeModelAlias
+    const remainingForRetry = eventSafeDeadline - Date.now() - 2_000
     const canFallbackRetry =
       isAskMode &&
-      elapsedMs < 16_000 &&
+      elapsedMs < 13_000 &&
+      remainingForRetry >= 5_000 &&
       (Boolean(activeReasoningEffort) ||
         dynamicSelection.definitions.length > 0 ||
         fallbackModel !== activeModelAlias)
 
     if (canFallbackRetry) {
-      const retryTimeoutMs = Math.max(6_000, Math.min(14_000, 26_000 - elapsedMs))
+      const retryTimeoutMs = Math.max(4_500, Math.min(10_000, remainingForRetry))
       try {
         agentResult = await runSocialAgentLoop({
           ctx,
@@ -893,7 +906,8 @@ export async function handleGroupChatEvent(
   }
 
   const parsedVoice = parseVoiceDirective(agentResult.text)
-  let replyText = parsedVoice.cleanText
+  const rawReplyMarkdown = parsedVoice.cleanText
+  let replyText = isAskMode ? formatMarkdownForQQ(rawReplyMarkdown) : rawReplyMarkdown
 
   if (isAskMode && replyText.length > askMaxReplyChars) {
     replyText = trimReplyToLimit(replyText, askMaxReplyChars)
@@ -948,6 +962,9 @@ export async function handleGroupChatEvent(
 
   if (replyText && containsBlockedKeyword(replyText, ctx.config.blocked_keywords)) {
     ctx.logger.warn('出站回复命中过滤关键词，已拦截', { conversationId })
+    if (isAskMode) {
+      await session.reply('回答内容命中了内容过滤关键词，已拦截。').catch(() => false)
+    }
     const bg = runPostPersist(ctx, session, state, mmState, settings, {
       now,
       stateDirty,
@@ -1181,10 +1198,56 @@ export async function handleGroupChatEvent(
     }
   }
 
-  // 2. 文字 / 表情包回复路径
+  // 2. 文字 / T2I 图片卡片 / 表情包回复路径
   let replyStyle: ReplyStyle = 'text'
   let chosenMemeId: string | undefined
+  let renderedAsCard = false
   let outgoing: OutgoingMessage = replyText
+
+  // /ask 深度思考优先使用 QFlareBot 内置 t2i 服务把 Markdown（标题/表格/代码块/长文）渲染成高清卡片图
+  if (
+    isAskMode &&
+    rawReplyMarkdown &&
+    shouldRenderAskCard(rawReplyMarkdown, ctx.config.ask_render_mode, ctx.config.ask_card_min_chars)
+  ) {
+    const t2iBudgetMs = eventSafeDeadline - Date.now() - 2_000
+    if (t2iBudgetMs >= 3_500) {
+      let t2i: T2IService | null = null
+      try {
+        t2i = ctx.service<T2IService>('t2i')
+      } catch {
+        t2i = null
+      }
+      if (t2i) {
+        try {
+          const cardHtml = renderMarkdownToCardHtml({
+            question: userText,
+            markdown: rawReplyMarkdown,
+            botName: session.botName,
+            badge: ctx.config.ask_reasoning_effort === 'high' ? '深度思考' : '智能问答',
+          })
+          const rendered = await t2i.renderUrl(cardHtml, {
+            type: 'jpeg',
+            quality: 88,
+            width: 1280,
+            height: 720,
+            fullPage: true,
+            timeoutMs: Math.min(8_000, t2iBudgetMs),
+          })
+          if (rendered?.url) {
+            outgoing = { image: { url: rendered.url } }
+            renderedAsCard = true
+            replyStyle = 'meme'
+          }
+        } catch (t2iErr) {
+          ctx.logger.warn('/ask T2I 卡片渲染失败，自动降级为 QQ 清爽纯文本', {
+            conversationId,
+            error: t2iErr instanceof Error ? t2iErr.message : String(t2iErr),
+          })
+        }
+      }
+    }
+  }
 
   if (!isAskMode && !voiceLog && ctx.config.enable_meme_reply && mmState) {
     const candidates = await listAvailableMemesForGroup(
@@ -1222,15 +1285,33 @@ export async function handleGroupChatEvent(
 
   let sendResult = await session.reply(outgoing)
   if (!sendResult.ok && typeof outgoing !== 'string') {
-    ctx.logger.warn('表情包发送失败，降级为纯文本回复', {
+    ctx.logger.warn(renderedAsCard ? 'T2I 卡片发送失败，降级为清爽纯文本回复' : '表情包发送失败，降级为纯文本回复', {
       conversationId,
       memeId: chosenMemeId,
+      renderedAsCard,
       status: sendResult.status,
       error: sendResult.error,
     })
     chosenMemeId = undefined
+    renderedAsCard = false
     replyStyle = 'text'
     sendResult = await session.reply(replyText)
+  }
+
+  // QQ 官方接口常因纯文本含未备案 URL 或超长直接拒收：自动脱链并收短重试，杜绝 /ask 无响应
+  if (!sendResult.ok && replyText) {
+    const safeRetryText = defangLinksForQQ(trimReplyToLimit(replyText, 1200))
+    if (safeRetryText && safeRetryText !== replyText) {
+      ctx.logger.warn('纯文本回复被 QQ 拒收，尝试脱链并缩短后重试', {
+        conversationId,
+        status: sendResult.status,
+        code: sendResult.code,
+      })
+      sendResult = await session.reply(safeRetryText)
+      if (sendResult.ok) {
+        replyText = safeRetryText
+      }
+    }
   }
 
   if (!sendResult.ok) {
@@ -1240,6 +1321,13 @@ export async function handleGroupChatEvent(
       code: sendResult.code,
       error: sendResult.error,
     })
+    if (isAskMode) {
+      await session
+        .reply(
+          `回答已生成但被 QQ 平台拒收（HTTP ${sendResult.status}${sendResult.code ? ` / ${sendResult.code}` : ''}），换个问法或去掉敏感词再试试。`,
+        )
+        .catch(() => false)
+    }
     const bg = runPostPersist(ctx, session, state, mmState, settings, {
       now,
       stateDirty,
@@ -1261,11 +1349,13 @@ export async function handleGroupChatEvent(
       channel: activeChannel,
       escalated,
       candidateToolCount,
+      modelAlias: activeModelAlias,
+      renderedAsCard: false,
     }
   }
 
   recordReplyRate(state, now)
-  const recordedText = replyStyle === 'meme' ? '[表情包]' : replyText
+  const recordedText = replyStyle === 'meme' && !renderedAsCard ? '[表情包]' : replyText
   state.recentMessages = appendContextMessage(
     freshContext,
     buildAssistantContextMessage(session.botName, recordedText, now, isAskMode ? 500 : undefined),
@@ -1298,7 +1388,7 @@ export async function handleGroupChatEvent(
 
   return {
     replied: true,
-    reason: voiceLog ? 'voice-fallback-text' : decision.reason,
+    reason: renderedAsCard ? 't2i-card' : voiceLog ? 'voice-fallback-text' : decision.reason,
     score: decision.score,
     replyText: recordedText,
     replyStyle,
@@ -1311,5 +1401,6 @@ export async function handleGroupChatEvent(
     escalated,
     candidateToolCount,
     modelAlias: activeModelAlias,
+    renderedAsCard,
   }
 }

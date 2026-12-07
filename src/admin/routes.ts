@@ -202,6 +202,7 @@ export function createAdminRoutes(): Route<SocialConfig>[] {
             modelAlias: ctx.config.model_alias || '(默认模型)',
             askModelAlias: ctx.config.ask_model_alias || '(复用 Flash 对话模型)',
             askReasoningEffort: ctx.config.ask_reasoning_effort || 'high',
+            askRenderMode: ctx.config.ask_render_mode || 'auto',
             visionModelAlias: ctx.config.vision_model_alias || '(跟随对话模型)',
             defaultMode: ctx.config.default_mode,
             defaultPersona: ctx.config.default_persona,

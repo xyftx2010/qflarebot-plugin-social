@@ -123,6 +123,27 @@ export interface AgentPromptService {
 }
 
 // ---------------------------------------------------------------------------
+// 内联契约：qflarebot-plugin-t2i（内置可选 HTML 渲染图片服务）
+// ---------------------------------------------------------------------------
+
+export interface T2IRenderOptions {
+  type?: 'jpeg' | 'png' | 'webp'
+  quality?: number
+  width?: number
+  height?: number
+  fullPage?: boolean
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+export interface T2IService {
+  renderUrl(html: string, options?: T2IRenderOptions): Promise<{ url: string }>
+  renderBase64(html: string, options?: T2IRenderOptions): Promise<{ base64: string; byteSize: number }>
+}
+
+export type AskRenderMode = 'auto' | 'always' | 'text'
+
+// ---------------------------------------------------------------------------
 // 插件配置与领域模型
 // ---------------------------------------------------------------------------
 
@@ -149,6 +170,10 @@ export interface SocialConfig {
   ask_max_output_tokens: number
   /** /ask（/问）单次回复字数上限（引导模型充分展开，同时防超长被 QQ 拒收） */
   ask_max_reply_chars: number
+  /** /ask（/问）排版与卡片渲染模式：auto（长文/含MD自动转图）/ always（始终转图）/ text（仅清爽纯文本） */
+  ask_render_mode: AskRenderMode
+  /** auto 模式下触发 T2I 卡片渲染的最小字数阈值 */
+  ask_card_min_chars: number
   /** /ask（/问）深度思考超时时间（毫秒） */
   ask_timeout_ms: number
   /** 默认群发言模式：auto 智能插话 / at 仅@回复 / off 关闭 */

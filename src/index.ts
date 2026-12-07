@@ -1,5 +1,5 @@
 import { definePlugin, meetsPermission } from '@qqbot/sdk'
-import type { AgentPromptService, LLMService, SocialConfig, SocialMode } from './types.js'
+import type { AgentPromptService, LLMService, SocialConfig, SocialMode, T2IService } from './types.js'
 import { configSchema, defaultConfig } from './config.js'
 import { ensureSchema } from './store/schema.js'
 import {
@@ -74,6 +74,7 @@ export default definePlugin<SocialConfig>({
   depends: {
     llm: '*',
     'core.tools': 'optional',
+    t2i: 'optional',
   },
 
   configSchema,
@@ -122,13 +123,21 @@ export default definePlugin<SocialConfig>({
   commands: {
     ask: {
       aliases: ['问'],
-      description: '深度思考问答（最强思考）',
+      description: '深度思考问答（卡片排版）',
       usage: '/ask <问题>',
       scenes: ['group', 'c2c'],
       async handler({ session, ctx, argText }) {
         const text = argText.trim()
         if (!text) return '用法：/ask <你的问题>（或 /问 <你的问题>）'
-        await handleGroupChatEvent(session, ctx, { forceReply: true, askMode: true, overrideText: text })
+        try {
+          await handleGroupChatEvent(session, ctx, { forceReply: true, askMode: true, overrideText: text })
+        } catch (err) {
+          ctx.logger.warn('/ask 命令执行异常', {
+            targetId: session.targetId,
+            error: err instanceof Error ? err.message : String(err),
+          })
+          return '深度思考处理时遇到意外异常，请稍后再试。'
+        }
         return undefined
       },
     },
@@ -246,6 +255,14 @@ export default definePlugin<SocialConfig>({
               ? '未在本群开启授权'
               : '关'
 
+        let t2iStatus = '未安装（自动使用清爽纯文本）'
+        try {
+          ctx.service<T2IService>('t2i')
+          t2iStatus = `已就绪（模式：${ctx.config.ask_render_mode}）`
+        } catch {
+          t2iStatus = `未启用（降级清爽纯文本 · 模式：${ctx.config.ask_render_mode}）`
+        }
+
         return [
           '【本群拟人聊天状态 v0.12.0 · 自适应 Social Agent】',
           `- 发言模式：${mode}`,
@@ -260,6 +277,7 @@ export default definePlugin<SocialConfig>({
           `- AI 语音互动：${voiceLine}`,
           `- 对话模型：${llmStatus}`,
           `- 深度问答（/问）：${askLlmStatus}`,
+          `- 卡片渲染（T2I）：${t2iStatus}`,
           `- 图片理解：${visionStatus}`,
           `- 今日模型用量：${llmUsageLine}`,
           `- 多模态统计：${todayLine}`,

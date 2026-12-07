@@ -311,7 +311,7 @@ export const ADMIN_PAGE_HTML = `<!doctype html>
       }
       document.getElementById('summary').textContent =
         '对话模型：' + data.config.modelAlias +
-        ' · /问 深度思考：' + (data.config.askModelAlias || '(复用 Flash)') + '（深度:' + (data.config.askReasoningEffort || 'high') + '）' +
+        ' · /问 深度思考：' + (data.config.askModelAlias || '(复用 Flash)') + '（深度:' + (data.config.askReasoningEffort || 'high') + ' / 卡片:' + (data.config.askRenderMode || 'auto') + '）' +
         ' · 视觉模型：' + data.config.visionModelAlias +
         ' · 默认模式：' + data.config.defaultMode +
         ' · 内置预设人格：' + (data.config.useBuiltinPersonas ? '开' : '关（仅自定义+蒸馏）')

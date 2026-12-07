@@ -10,7 +10,8 @@ import { invalidateStyleCache } from '../src/learning/prompt-compiler.js'
 import { buildSocialSystemPrompt, listAllPersonas, resolvePersona } from '../src/persona/manager.js'
 import { handleGroupChatEvent, resetDedupForTest, resolveAskModelAlias, trimReplyToLimit } from '../src/chat/pipeline.js'
 import { sanitizeLeakedToolMarkup } from '../src/agent/loop.js'
-import type { LLMChatRequest, LLMModelInfo, LLMService } from '../src/types.js'
+import { defangLinksForQQ, formatMarkdownForQQ, renderMarkdownToCardHtml } from '../src/format/markdown.js'
+import type { LLMChatRequest, LLMModelInfo, LLMService, T2IService } from '../src/types.js'
 import { createSqliteTestDB } from './helpers/sqlite-db.js'
 
 function makeLlm(opts: {
@@ -337,5 +338,115 @@ describe('Persona optimization (custom + style distillation only) & /ask Flash m
     })
     expect(prompt).toContain('贴合下方的本群语言风格')
     expect(prompt).not.toContain('活泼群友')
+  })
+
+  it('renders rich Markdown /ask answers into T2I image cards, falls back to clean QQ text, and defangs links on QQ reject', async () => {
+    const db = createSqliteTestDB()
+    const mdAnswer = [
+      '### 迈腾 200 万辆纪念款核心规格',
+      '',
+      '| 项目 | 280TSI | 330TSI |',
+      '| --- | --- | --- |',
+      '| 发动机 | **1.4T** 150马力 | **2.0T** 186马力 |',
+      '| 变速箱 | 7速干式双离合 | 7速湿式双离合 |',
+      '',
+      '- 更多详情见 [一汽大众官网](https://vw.faw-vw.com/magotan)',
+    ].join('\n')
+
+    // 1. 单元测试：Markdown -> 清爽纯文本 & HTML 卡片（含表格与 XSS 转义）
+    const plain = formatMarkdownForQQ(mdAnswer)
+    expect(plain).toContain('【迈腾 200 万辆纪念款核心规格】')
+    expect(plain).toContain('• 发动机：280TSI 1.4T 150马力｜330TSI 2.0T 186马力')
+    expect(plain).not.toContain('###')
+    expect(plain).not.toContain('**')
+    expect(plain).not.toContain('| --- |')
+
+    const html = renderMarkdownToCardHtml({
+      question: '详细罗列一下迈腾200w纪念款属性规格 <script>alert(1)</script>',
+      markdown: mdAnswer,
+      botName: '大肥銮',
+      badge: '深度思考',
+    })
+    expect(html).toContain('<table>')
+    expect(html).toContain('<strong>1.4T</strong>')
+    expect(html).not.toContain('<script>alert(1)</script>')
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
+    expect(defangLinksForQQ('详情看 https://vw.faw-vw.com/magotan 吧')).not.toContain('https://')
+
+    // 2. 安装内置 t2i 服务时，/ask 含表格自动渲染为卡片图片发送（零 Worker Base64 CPU 开销）
+    const renderUrl = vi.fn(async () => ({ url: 'https://t2i.example.com/text2img/card_001' }))
+    const t2i: T2IService = {
+      renderUrl,
+      renderBase64: vi.fn(async () => ({ base64: 'AAA', byteSize: 3 })),
+    }
+    const { llm } = makeLlm({ onChat: async () => ({ text: mdAnswer }) })
+    const ctx = createMockContext(plugin, {
+      config: { ...defaultConfig, model_alias: 'gemini-flash', ask_render_mode: 'auto' },
+      db,
+      services: { llm, t2i },
+    })
+    const cardSession = createMockSession({
+      scene: 'group',
+      event: 'qq.group.at_message',
+      targetId: 'grp-t2i',
+      userId: 'u-1',
+      content: '详细罗列一下迈腾200w纪念款属性规格',
+      atMe: true,
+    })
+    const cardOut = await handleGroupChatEvent(cardSession, ctx, {
+      forceReply: true,
+      askMode: true,
+      overrideText: '详细罗列一下迈腾200w纪念款属性规格',
+      awaitBackground: true,
+    })
+    expect(cardOut.replied).toBe(true)
+    expect(cardOut.renderedAsCard).toBe(true)
+    expect(renderUrl).toHaveBeenCalledTimes(1)
+    expect(cardSession.replies[0]).toEqual({ image: { url: 'https://t2i.example.com/text2img/card_001' } })
+
+    // 3. T2I 失败 + QQ 首次拒收含链接文本 -> 自动降级清爽纯文本并脱链重试，杜绝无响应
+    const failingT2i: T2IService = {
+      renderUrl: vi.fn(async () => {
+        throw new Error('T2I timeout')
+      }),
+      renderBase64: vi.fn(async () => {
+        throw new Error('T2I timeout')
+      }),
+    }
+    const fallbackCtx = createMockContext(plugin, {
+      config: { ...defaultConfig, model_alias: 'gemini-flash', ask_render_mode: 'auto' },
+      db,
+      services: { llm, t2i: failingT2i },
+    })
+    const fbSession = createMockSession({
+      scene: 'group',
+      event: 'qq.group.at_message',
+      targetId: 'grp-t2i-fb',
+      userId: 'u-2',
+      content: '详细罗列一下迈腾200w纪念款属性规格',
+      atMe: true,
+    })
+    let replyCalls = 0
+    const origReply = fbSession.reply.bind(fbSession)
+    fbSession.reply = vi.fn(async (msg) => {
+      replyCalls += 1
+      if (replyCalls === 1 && typeof msg === 'string' && /https?:\/\//.test(msg)) {
+        return { ok: false, status: 400, code: 40054005, error: 'not allow url' }
+      }
+      return origReply(msg)
+    })
+
+    const fbOut = await handleGroupChatEvent(fbSession, fallbackCtx, {
+      forceReply: true,
+      askMode: true,
+      overrideText: '详细罗列一下迈腾200w纪念款属性规格',
+      awaitBackground: true,
+    })
+    expect(fbOut.replied).toBe(true)
+    expect(fbOut.renderedAsCard).toBe(false)
+    expect(replyCalls).toBe(2)
+    expect(String(fbSession.replies[0])).toContain('【迈腾 200 万辆纪念款核心规格】')
+    expect(String(fbSession.replies[0])).not.toContain('https://')
+    expect(String(fbSession.replies[0])).not.toContain('###')
   })
 })
