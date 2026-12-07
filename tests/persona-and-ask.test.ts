@@ -8,7 +8,7 @@ import { upsertLearningGroupSettings } from '../src/store/learning-db.js'
 import { collectOnlineCorpusMessage, publishStyleProfileVersion, runGroupLearningJob } from '../src/learning/scheduler.js'
 import { invalidateStyleCache } from '../src/learning/prompt-compiler.js'
 import { buildSocialSystemPrompt, listAllPersonas, resolvePersona } from '../src/persona/manager.js'
-import { handleGroupChatEvent, resetDedupForTest, resolveAskModelAlias } from '../src/chat/pipeline.js'
+import { handleGroupChatEvent, resetDedupForTest, resolveAskModelAlias, trimReplyToLimit } from '../src/chat/pipeline.js'
 import { sanitizeLeakedToolMarkup } from '../src/agent/loop.js'
 import type { LLMChatRequest, LLMModelInfo, LLMService } from '../src/types.js'
 import { createSqliteTestDB } from './helpers/sqlite-db.js'
@@ -50,7 +50,7 @@ function makeLlm(opts: {
   return { llm, chat, seen }
 }
 
-describe('Persona optimization (custom + style distillation only) & /ask DeepSeek V4Pro thinking', () => {
+describe('Persona optimization (custom + style distillation only) & /ask Flash max thinking', () => {
   beforeEach(() => {
     resetSchemaReadyForTest()
     resetDedupForTest()
@@ -180,11 +180,10 @@ describe('Persona optimization (custom + style distillation only) & /ask DeepSee
     expect(usr).not.toMatch(/\(u_[0-9a-f]+\)/)
   })
 
-  it('auto-selects DeepSeek V4Pro / configured ask_model_alias on /ask (/问), enlarges thinking budget, and strips <think> tags', async () => {
+  it('stays on Flash for all traffic (ignoring DeepSeek V4Pro) and enables reasoning_effort=high on /ask (/问)', async () => {
     const db = createSqliteTestDB()
     const models: LLMModelInfo[] = [
-      { alias: 'chat-fast', provider: 'openai', model: 'gpt-4o-mini', capabilities: ['text', 'tools'] },
-      { alias: 'ds-chat', provider: 'deepseek', model: 'deepseek-chat', capabilities: ['text', 'tools'] },
+      { alias: 'gemini-flash', provider: 'google', model: 'gemini-2.5-flash', capabilities: ['text', 'tools', 'reasoning'] },
       { alias: 'ds-v4-pro', provider: 'deepseek', model: 'deepseek-v4-pro', capabilities: ['text', 'tools', 'reasoning'] },
     ]
 
@@ -196,18 +195,23 @@ describe('Persona optimization (custom + style distillation only) & /ask DeepSee
       }),
     })
 
-    // 1. ask_model_alias 留空时自动匹配 DeepSeek V4Pro
-    const autoResolved = await resolveAskModelAlias(defaultConfig, llm)
-    expect(autoResolved).toEqual({ alias: 'ds-v4-pro', matchedBy: 'auto-deepseek-v4pro' })
+    // 1. 即使存在 DeepSeek V4Pro，留空 ask_model_alias 时也只用 Flash，绝不切到 V4Pro
+    const sameFlashResolved = await resolveAskModelAlias({ ...defaultConfig, model_alias: 'gemini-flash' }, llm)
+    expect(sameFlashResolved).toEqual({ alias: 'gemini-flash', matchedBy: 'same-chat-model' })
 
-    // 2. 通过 /问（/ask 别名）命令触发深度思考
+    const autoFlashResolved = await resolveAskModelAlias(defaultConfig, llm)
+    expect(autoFlashResolved).toEqual({ alias: 'gemini-flash', matchedBy: 'auto-flash' })
+
+    // 2. 通过 /问（/ask 别名）命令触发最强深度思考（reasoning_effort: 'high'）
     const ctxOpts = {
       config: {
         ...defaultConfig,
-        model_alias: 'chat-fast',
+        model_alias: 'gemini-flash',
         custom_persona_prompt: '你是一个严谨且友好的技术伙伴。',
         enable_meme_reply: true,
-        ask_max_output_tokens: 3072,
+        ask_reasoning_effort: 'high' as const,
+        ask_max_output_tokens: 6144,
+        ask_max_reply_chars: 1800,
         ask_timeout_ms: 24_000,
       },
       db,
@@ -219,29 +223,67 @@ describe('Persona optimization (custom + style distillation only) & /ask DeepSee
     })
 
     expect(seen).toHaveLength(1)
-    expect(seen[0]?.model).toBe('ds-v4-pro')
-    expect(seen[0]?.max_tokens).toBe(3072)
+    expect(seen[0]?.model).toBe('gemini-flash')
+    expect(seen[0]?.reasoning_effort).toBe('high')
+    expect(seen[0]?.max_tokens).toBe(6144)
     expect(seen[0]?.temperature).toBeLessThanOrEqual(0.6)
     expect(String(seen[0]?.messages[0]?.content)).toContain('群友通过 /问 向你认真提问')
+    expect(String(seen[0]?.messages[0]?.content)).toContain('约 1800 字以内')
     expect(askSession.replies).toEqual(['快排平均时间复杂度是 O(n log n)，最坏情况是 O(n^2)。'])
 
-    // 3. 显式配置 ask_model_alias 优先级最高
-    const explicitResolved = await resolveAskModelAlias(
-      { ...defaultConfig, ask_model_alias: 'my-deepseek-v4pro-thinking' },
-      llm,
-    )
-    expect(explicitResolved).toEqual({ alias: 'my-deepseek-v4pro-thinking', matchedBy: 'configured' })
+    // 验证 /ask 超长回复按句末安全收尾，不直接截断半句话
+    const longAnswer = `${'这是一段很详细的深度推理分析内容。'.repeat(30)}结尾补充说明。`
+    const trimmed = trimReplyToLimit(longAnswer, 350)
+    expect(trimmed.length).toBeLessThanOrEqual(350)
+    expect(trimmed.endsWith('。…')).toBe(true)
 
-    // 4. 未闭合 <think> 也能安全清理
+    // 3. 普通群聊走 Flash 且不额外传 reasoning_effort（保持快响应）
+    const normalCtx = createMockContext(plugin, {
+      ...ctxOpts,
+      config: { ...ctxOpts.config, cooldown_seconds: 0, enable_meme_reply: false },
+    })
+    await handleGroupChatEvent(
+      createMockSession({
+        scene: 'group',
+        event: 'qq.group.at_message',
+        targetId: 'grp-ask',
+        userId: 'u-ask',
+        messageId: 'normal-flash-1',
+        content: '中午吃啥好',
+        atMe: true,
+      }),
+      normalCtx,
+      { now: () => 1_765_100_000_000, awaitBackground: true },
+    )
+    expect(seen[1]?.model).toBe('gemini-flash')
+    expect(seen[1]?.reasoning_effort).toBeUndefined()
+
+    // 4. 若存在专门的 Flash 强思考别名（如 flash-high），自动优先识别它；显式 ask_model_alias 优先级最高
+    const { llm: llmWithFlashHigh } = makeLlm({
+      models: [
+        ...models,
+        { alias: 'flash-high', provider: 'google', model: 'gemini-2.5-flash-thinking', capabilities: ['text', 'tools', 'reasoning'] },
+      ],
+    })
+    const autoFlashHigh = await resolveAskModelAlias({ ...defaultConfig, model_alias: 'gemini-flash' }, llmWithFlashHigh)
+    expect(autoFlashHigh).toEqual({ alias: 'flash-high', matchedBy: 'auto-flash-thinking' })
+
+    const explicitResolved = await resolveAskModelAlias(
+      { ...defaultConfig, ask_model_alias: 'my-flash-max' },
+      llmWithFlashHigh,
+    )
+    expect(explicitResolved).toEqual({ alias: 'my-flash-max', matchedBy: 'configured' })
+
+    // 5. 未闭合 <think> 也能安全清理
     expect(sanitizeLeakedToolMarkup('<think>正在深度思考中...')).toBe('')
     expect(sanitizeLeakedToolMarkup('<think>思考</think>最终答案')).toBe('最终答案')
 
-    // 5. /social status 清晰展示深度思考模型状态
+    // 6. /social status 清晰展示 Flash 模型与最强思考深度
     const statusSession = await runCommand(plugin, 'social status', '', {
       session: { scene: 'group', targetId: 'grp-ask' },
       ctx: ctxOpts,
     })
-    expect(String(statusSession.replies[0])).toContain('深度问答（/问）：正常（ds-v4-pro · 自动匹配 V4Pro）')
+    expect(String(statusSession.replies[0])).toContain('深度问答（/问）：正常（gemini-flash · 复用对话模型 / 思考深度:high）')
   })
 
   it('replies with a clear fallback hint instead of staying silent when /ask model call fails', async () => {
@@ -252,7 +294,7 @@ describe('Persona optimization (custom + style distillation only) & /ask DeepSee
       },
     })
     const ctxOpts = {
-      config: { ...defaultConfig, ask_model_alias: 'deepseek-v4-pro' },
+      config: { ...defaultConfig, ask_model_alias: 'gemini-flash' },
       db,
       services: { llm },
     }

@@ -2,6 +2,7 @@ import type { PluginContext, PluginToolArtifact } from '@qqbot/sdk'
 import type {
   AgentChannel,
   LLMChatMessage,
+  LLMReasoningEffort,
   LLMService,
   LLMToolCall,
   LLMToolDefinition,
@@ -19,8 +20,10 @@ export interface AgentLoopInput {
   channel: AgentChannel
   toolDefs: LLMToolDefinition[]
   externalDiscovered: DiscoveredExternalTools | null
-  /** 可选覆盖模型别名（如 /ask 深度思考模式使用 DeepSeek V4Pro） */
+  /** 可选覆盖模型别名（如 /ask 深度思考模式使用 Flash 强思考别名） */
   modelAlias?: string
+  /** 可选思考深度（如 /ask 模式下传 'high' 开启最强深度思考） */
+  reasoningEffort?: LLMReasoningEffort
   /** 可选覆盖最大输出 Token */
   maxOutputTokens?: number
   /** 可选覆盖单次请求超时（毫秒） */
@@ -172,6 +175,7 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
   const effectiveMaxTokens = Math.max(32, Math.floor(input.maxOutputTokens ?? ctx.config.max_output_tokens))
   const effectiveTimeoutMs = Math.max(3_000, Math.floor(input.timeoutMs ?? ctx.config.llm_timeout_ms))
   const effectiveTemp = input.temperature ?? ctx.config.temperature
+  const reasoningField = input.reasoningEffort ? { reasoning_effort: input.reasoningEffort } : {}
 
   const usage = { runs: 0, toolCalls: 0, toolFailures: 0, inputTokens: 0, outputTokens: 0 }
   const toolLogs: Array<Omit<ToolExecutionLog, 'id'>> = []
@@ -187,6 +191,7 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
       temperature: effectiveTemp,
       max_tokens: effectiveMaxTokens,
       timeout_ms: timeoutMs,
+      ...reasoningField,
     })
     usage.runs += 1
     usage.inputTokens += res.usage?.input_tokens ?? 0
@@ -223,6 +228,7 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
       temperature: effectiveTemp,
       max_tokens: Math.max(effectiveMaxTokens, 260),
       timeout_ms: Math.min(effectiveTimeoutMs, remainingMs),
+      ...reasoningField,
     })
     usage.runs += 1
     usage.inputTokens += res.usage?.input_tokens ?? 0
@@ -403,6 +409,7 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
     temperature: effectiveTemp,
     max_tokens: effectiveMaxTokens,
     timeout_ms: finalTimeout,
+    ...reasoningField,
   })
   usage.runs += 1
   usage.inputTokens += finalRes.usage?.input_tokens ?? 0

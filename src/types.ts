@@ -58,6 +58,8 @@ export interface LLMChatMessage {
 
 export type LLMToolChoice = 'auto' | 'none' | 'required' | { name: string }
 
+export type LLMReasoningEffort = 'low' | 'medium' | 'high'
+
 export interface LLMChatRequest {
   model?: string
   messages: LLMChatMessage[]
@@ -67,6 +69,8 @@ export interface LLMChatRequest {
   max_tokens?: number
   top_p?: number
   stop?: string | string[]
+  /** 思考深度控制（供支持 reasoning_effort 的 LLM 接口 / 上游模型使用，不支持时会被忽略） */
+  reasoning_effort?: LLMReasoningEffort
   timeout_ms?: number
   signal?: AbortSignal
 }
@@ -133,14 +137,18 @@ export interface CustomPersonaItem {
 }
 
 export interface SocialConfig {
-  /** 对话模型别名；留空使用 LLM 插件的默认模型 */
+  /** 对话模型别名（如 flash）；留空使用 LLM 接口默认模型 */
   model_alias: string
   /** 独立视觉模型别名；留空时回退到 model_alias / LLM 默认模型 */
   vision_model_alias: string
-  /** /ask（/问）深度思考专用模型别名（例如 deepseek-v4-pro）；留空时优先自动匹配 DeepSeek V4Pro / reasoning 模型 */
+  /** /ask（/问）专用模型别名（可选，例如专门配置了最强思考的 flash-high 别名）；留空时优先匹配 Flash 强思考别名，否则直接复用对话模型（Flash） */
   ask_model_alias: string
+  /** /ask（/问）思考深度等级：high（最强）/ medium / low / off */
+  ask_reasoning_effort: LLMReasoningEffort | 'off'
   /** /ask（/问）深度思考最大输出 Token（需覆盖思维链与正文） */
   ask_max_output_tokens: number
+  /** /ask（/问）单次回复字数上限（引导模型充分展开，同时防超长被 QQ 拒收） */
+  ask_max_reply_chars: number
   /** /ask（/问）深度思考超时时间（毫秒） */
   ask_timeout_ms: number
   /** 默认群发言模式：auto 智能插话 / at 仅@回复 / off 关闭 */

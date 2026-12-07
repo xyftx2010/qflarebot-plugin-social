@@ -122,7 +122,7 @@ export default definePlugin<SocialConfig>({
   commands: {
     ask: {
       aliases: ['问'],
-      description: '深度思考问答（支持V4Pro）',
+      description: '深度思考问答（最强思考）',
       usage: '/ask <问题>',
       scenes: ['group', 'c2c'],
       async handler({ session, ctx, argText }) {
@@ -185,12 +185,16 @@ export default definePlugin<SocialConfig>({
             const tag =
               askResolved.matchedBy === 'configured'
                 ? '已配置'
-                : askResolved.matchedBy === 'auto-deepseek-v4pro'
-                  ? '自动匹配 V4Pro'
-                  : askResolved.matchedBy === 'auto-deepseek-reasoning'
-                    ? '自动匹配深度思考'
-                    : '回退对话模型'
-            askLlmStatus = `正常（${askModel.alias} · ${tag}）`
+                : askResolved.matchedBy === 'auto-flash-thinking'
+                  ? '自动匹配 Flash 强思考'
+                  : askResolved.matchedBy === 'auto-flash'
+                    ? '自动匹配 Flash'
+                    : '复用对话模型'
+            const effortLabel =
+              ctx.config.ask_reasoning_effort && ctx.config.ask_reasoning_effort !== 'off'
+                ? ` / 思考深度:${ctx.config.ask_reasoning_effort}`
+                : ''
+            askLlmStatus = `正常（${askModel.alias} · ${tag}${effortLabel}）`
           } catch (askErr) {
             const askMsg = askErr instanceof Error ? askErr.message : String(askErr)
             askLlmStatus = `不可用（配置别名：${askResolved.alias || '默认'}；原因：${askMsg}）`

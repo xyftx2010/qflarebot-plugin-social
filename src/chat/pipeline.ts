@@ -107,7 +107,7 @@ export interface PipelineOptions {
   fetchImpl?: typeof fetch
   /** 显式命令（如 /ask）强制触发并进入 Full Agent */
   forceReply?: boolean
-  /** /ask（/问）深度思考模式：优先调用 DeepSeek V4Pro / reasoning 模型并放宽输出与超时预算 */
+  /** /ask（/问）深度思考模式：复用 Flash 模型并开启最强思考深度（reasoning_effort=high） */
   askMode?: boolean
   /** 显式文本覆盖（例如 /ask 去掉命令前缀后的正文） */
   overrideText?: string
@@ -135,14 +135,15 @@ export interface PipelineOutcome {
 
 export interface ResolvedAskModel {
   alias?: string
-  matchedBy: 'configured' | 'auto-deepseek-v4pro' | 'auto-deepseek-reasoning' | 'fallback'
+  matchedBy: 'configured' | 'auto-flash-thinking' | 'auto-flash' | 'same-chat-model'
 }
 
 /**
- * 为 /ask（/问）解析深度思考模型别名：
- * 1. 优先使用配置项 ask_model_alias；
- * 2. 留空时自动在「LLM 接口」已注册模型中优先匹配 DeepSeek V4Pro（其次 DeepSeek reasoning/reasoner）；
- * 3. 若均未配置则平滑回退到常规对话模型。
+ * 为 /ask（/问）解析模型别名（全面回归 Flash）：
+ * 1. 优先使用显式配置的 ask_model_alias（例如专门配置了最强思考参数的 flash-high 别名）；
+ * 2. 留空时在「LLM 接口」已注册模型中优先查找专门的 Flash 强思考别名（如 flash-high / flash-thinking）；
+ * 3. 若未单独配置强思考别名，则直接复用当前对话模型（model_alias，如 flash）；若 model_alias 也留空，则优先匹配列表中的 flash 模型；
+ * 4. 绝不再自动切换到 DeepSeek V4Pro。
  */
 export async function resolveAskModelAlias(
   config: SocialConfig,
@@ -153,36 +154,41 @@ export async function resolveAskModelAlias(
     return { alias: configured, matchedBy: 'configured' }
   }
 
+  const chatAlias = (config.model_alias ?? '').trim()
   try {
     const models = await llm.listModels()
     if (Array.isArray(models) && models.length > 0) {
-      const scoreModel = (m: { alias: string; provider: string; model: string; capabilities: string[] }): number => {
-        const hay = `${m.alias} ${m.provider} ${m.model}`.toLowerCase()
-        const hasReasoning = m.capabilities.includes('reasoning')
-        const isDeepSeek = hay.includes('deepseek')
-        const isV4 = /\bv4\b|v4[-_]?pro|deepseek[-_/]?v4/.test(hay)
-        const isPro = /\bpro\b|v4[-_]?pro/.test(hay)
-        const isThinkName = /reasoner|think|r1/.test(hay)
+      let bestFlashThinking: { alias: string; score: number } | null = null
+      let bestFlash: { alias: string; score: number } | null = null
 
-        if (isDeepSeek && isV4 && isPro) return hasReasoning ? 100 : 95
-        if (/v4[-_]?pro/.test(hay)) return hasReasoning ? 92 : 88
-        if (isDeepSeek && isV4) return hasReasoning ? 85 : 80
-        if (isDeepSeek && (hasReasoning || isThinkName)) return hasReasoning ? 70 : 65
-        return 0
-      }
-
-      let best: { alias: string; score: number } | null = null
       for (const m of models) {
-        const score = scoreModel(m)
-        if (score > 0 && (!best || score > best.score)) {
-          best = { alias: m.alias, score }
+        const hay = `${m.alias} ${m.provider} ${m.model}`.toLowerCase()
+        if (!hay.includes('flash')) continue
+
+        const hasReasoning = m.capabilities.includes('reasoning')
+        const isHighThinkName = /(?:high|max|deep|think|thinking|reason|pro-think)/.test(hay)
+
+        if (isHighThinkName && m.alias !== chatAlias) {
+          const score = (hasReasoning ? 100 : 90) + (/high|max/.test(hay) ? 10 : 0)
+          if (!bestFlashThinking || score > bestFlashThinking.score) {
+            bestFlashThinking = { alias: m.alias, score }
+          }
+        }
+
+        const baseScore = hasReasoning ? 60 : 50
+        if (!bestFlash || baseScore > bestFlash.score) {
+          bestFlash = { alias: m.alias, score: baseScore }
         }
       }
-      if (best) {
-        return {
-          alias: best.alias,
-          matchedBy: best.score >= 80 ? 'auto-deepseek-v4pro' : 'auto-deepseek-reasoning',
-        }
+
+      if (bestFlashThinking) {
+        return { alias: bestFlashThinking.alias, matchedBy: 'auto-flash-thinking' }
+      }
+      if (chatAlias) {
+        return { alias: chatAlias, matchedBy: 'same-chat-model' }
+      }
+      if (bestFlash) {
+        return { alias: bestFlash.alias, matchedBy: 'auto-flash' }
       }
     }
   } catch {
@@ -190,13 +196,28 @@ export async function resolveAskModelAlias(
   }
 
   return {
-    alias: config.model_alias.trim() || undefined,
-    matchedBy: 'fallback',
+    alias: chatAlias || undefined,
+    matchedBy: 'same-chat-model',
   }
 }
 
 function resolveConversationId(session: Session): string {
   return session.scene === 'group' ? session.targetId : `c2c:${session.userId}`
+}
+
+/** 超过回复字数上限时，优先在换行或句末标点处平滑截断，避免直接截断半句话 */
+export function trimReplyToLimit(text: string, maxChars: number): string {
+  const cleaned = text.trim()
+  if (maxChars <= 0 || cleaned.length <= maxChars) return cleaned
+  const windowText = cleaned.slice(0, maxChars - 1)
+  const minKeep = Math.floor(maxChars * 0.6)
+  for (const sep of ['\n\n', '\n', '。', '！', '？', '.', '!', '?', '；', ';']) {
+    const idx = windowText.lastIndexOf(sep)
+    if (idx >= minKeep) {
+      return `${windowText.slice(0, idx + sep.length).trimEnd()}…`
+    }
+  }
+  return `${windowText.trimEnd()}…`
 }
 
 function selectRelevantMemories(
@@ -377,7 +398,7 @@ export async function handleGroupChatEvent(
   const sharedDeadline =
     startedAt +
     (isAskMode
-      ? Math.max(8_000, Math.min(28_000, ctx.config.ask_timeout_ms || 22_000))
+      ? Math.max(8_000, Math.min(28_000, ctx.config.ask_timeout_ms || 24_000))
       : Math.max(6_000, ctx.config.agent_budget_ms || 18_000))
   await ensureSchema(ctx.db, ctx.logger)
 
@@ -522,11 +543,16 @@ export async function handleGroupChatEvent(
   const activeModelAlias = isAskMode
     ? askModelResolved?.alias
     : ctx.config.model_alias.trim() || undefined
+  const activeReasoningEffort =
+    isAskMode && ctx.config.ask_reasoning_effort && ctx.config.ask_reasoning_effort !== 'off'
+      ? ctx.config.ask_reasoning_effort
+      : undefined
   const activeMaxTokens = isAskMode
-    ? Math.max(256, ctx.config.ask_max_output_tokens || 2048)
+    ? Math.max(512, ctx.config.ask_max_output_tokens || 6144)
     : ctx.config.max_output_tokens
+  const askMaxReplyChars = Math.min(4000, Math.max(300, Math.floor(ctx.config.ask_max_reply_chars || 1500)))
   const activeTimeoutMs = isAskMode
-    ? Math.max(5_000, Math.min(28_000, ctx.config.ask_timeout_ms || 22_000))
+    ? Math.max(5_000, Math.min(28_000, ctx.config.ask_timeout_ms || 24_000))
     : ctx.config.llm_timeout_ms
   const activeTemperature = isAskMode
     ? Math.min(ctx.config.temperature, 0.6)
@@ -570,6 +596,8 @@ export async function handleGroupChatEvent(
         config: ctx.config,
         userText,
         recentMessages: priorContext,
+        // /ask 深度问答仅保留群聊基本口吻（模式 B），不注入短句闲聊范例来压缩回答长度
+        mode: isAskMode ? 'B' : 'E',
         now,
       })
     : null
@@ -583,6 +611,7 @@ export async function handleGroupChatEvent(
     buildSocialSystemPrompt(persona, relevantMemories, session.botName, {
       hasStyleProfile: Boolean(compiledStyle?.enabled),
       askMode: isAskMode,
+      askMaxReplyChars: isAskMode ? askMaxReplyChars : undefined,
       hasTools: dynamicSelection.definitions.length > 0 || canEscalate,
     }),
     compiledStyle?.promptBlock ?? '',
@@ -651,6 +680,7 @@ export async function handleGroupChatEvent(
       toolDefs: dynamicSelection.definitions,
       externalDiscovered,
       modelAlias: activeModelAlias,
+      reasoningEffort: activeReasoningEffort,
       maxOutputTokens: activeMaxTokens,
       timeoutMs: activeTimeoutMs,
       temperature: activeTemperature,
@@ -781,6 +811,10 @@ export async function handleGroupChatEvent(
 
   const parsedVoice = parseVoiceDirective(agentResult.text)
   let replyText = parsedVoice.cleanText
+
+  if (isAskMode && replyText.length > askMaxReplyChars) {
+    replyText = trimReplyToLimit(replyText, askMaxReplyChars)
+  }
 
   if (ctx.config.agent_show_tool_progress && agentResult.toolLogs.length > 0 && replyText) {
     const names = [...new Set(agentResult.toolLogs.map((l) => l.toolId))].join('、')
@@ -1151,7 +1185,7 @@ export async function handleGroupChatEvent(
   const recordedText = replyStyle === 'meme' ? '[表情包]' : replyText
   state.recentMessages = appendContextMessage(
     freshContext,
-    buildAssistantContextMessage(session.botName, recordedText, now),
+    buildAssistantContextMessage(session.botName, recordedText, now, isAskMode ? 500 : undefined),
     ctx.config,
     now,
   )

@@ -50,12 +50,17 @@ export function buildUserContextMessage(session: Session, now = Date.now()): Con
   }
 }
 
-export function buildAssistantContextMessage(botName: string, replyText: string, now = Date.now()): ContextMessage {
+export function buildAssistantContextMessage(
+  botName: string,
+  replyText: string,
+  now = Date.now(),
+  maxLen = MAX_SINGLE_MSG_LEN,
+): ContextMessage {
   return {
     role: 'assistant',
     speakerKey: 'bot',
     speakerName: botName.trim() || '我',
-    text: truncateText(replyText, MAX_SINGLE_MSG_LEN),
+    text: truncateText(replyText, Math.max(60, maxLen)),
     atMe: false,
     ts: now,
   }
