@@ -436,10 +436,10 @@
       "ask_max_output_tokens": {
         "type": "integer",
         "title": "/ask 深度思考最大输出 Token",
-        "description": "最强思考模式会先消耗较长思维链 Token，建议 4096 ~ 8192（默认 6144），确保思考链与较长正文都能完整输出。",
+        "description": "最强思考模式会先消耗较长思维链 Token，建议 3072 ~ 6144（默认 4096），兼顾长回复与单次响应速度。",
         "minimum": 512,
         "maximum": 16384,
-        "default": 6144
+        "default": 4096
       },
       "ask_max_reply_chars": {
         "type": "integer",
@@ -1422,7 +1422,7 @@
     "vision_model_alias": "",
     "ask_model_alias": "",
     "ask_reasoning_effort": "high",
-    "ask_max_output_tokens": 6144,
+    "ask_max_output_tokens": 4096,
     "ask_max_reply_chars": 1500,
     "ask_timeout_ms": 24000,
     "default_mode": "auto",

@@ -220,6 +220,36 @@ export function trimReplyToLimit(text: string, maxChars: number): string {
   return `${windowText.trimEnd()}…`
 }
 
+/** 将底层 LLM 异常转换为面向群友的简短、脱敏诊断原因（绝不暴露密钥或内网地址） */
+export function summarizeSafeAskError(errMsg: string): string {
+  const raw = (errMsg || '').trim()
+  const lower = raw.toLowerCase()
+  if (/timeout|timed out|abort|deadline|超时/.test(lower)) {
+    return '上游模型响应超时（可适当调大「LLM 接口」超时，或把 /ask 思考深度改为 medium/off）'
+  }
+  if (/not found|unknown model|no model|alias|不存在|未找到/.test(lower)) {
+    return '模型别名未找到（请检查 /ask 模型别名与对话模型别名）'
+  }
+  if (/\b401\b|\b403\b|unauthorized|forbidden|api[_ -]?key|鉴权/.test(lower)) {
+    return '上游鉴权失败（请检查「LLM 接口」API Key）'
+  }
+  if (/\b429\b|rate ?limit|quota|too many requests|限流|额度/.test(lower)) {
+    return '上游触发限流或额度不足'
+  }
+  if (/\b400\b|\b422\b|invalid|unsupported|reasoning|thinking|bad request/.test(lower)) {
+    return '上游拒绝请求参数（可能不支持当前思考参数或 max_tokens）'
+  }
+  if (/\b50[0234]\b|upstream|service unavailable|bad gateway/.test(lower)) {
+    return '上游模型服务暂时异常'
+  }
+  const sanitized = raw
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/(?:sk|key|token|bearer)[-_a-z0-9]{6,}/gi, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return sanitized ? sanitized.slice(0, 60) : '模型调用异常'
+}
+
 function selectRelevantMemories(
   memories: readonly GroupMemory[],
   queryText: string,
@@ -548,7 +578,7 @@ export async function handleGroupChatEvent(
       ? ctx.config.ask_reasoning_effort
       : undefined
   const activeMaxTokens = isAskMode
-    ? Math.max(512, ctx.config.ask_max_output_tokens || 6144)
+    ? Math.max(512, ctx.config.ask_max_output_tokens || 4096)
     : ctx.config.max_output_tokens
   const askMaxReplyChars = Math.min(4000, Math.max(300, Math.floor(ctx.config.ask_max_reply_chars || 1500)))
   const activeTimeoutMs = isAskMode
@@ -665,8 +695,9 @@ export async function handleGroupChatEvent(
   let candidateToolCount = dynamicSelection.definitions.length
   let agentResult
 
-  const maxStepsForChannel =
-    !opts.forceReply && !session.atMe
+  const maxStepsForChannel = isAskMode
+    ? Math.min(2, Math.max(1, ctx.config.agent_max_tool_steps || 2))
+    : !opts.forceReply && !session.atMe
       ? Math.min(ctx.config.agent_auto_max_steps, ctx.config.agent_max_tool_steps)
       : ctx.config.agent_max_tool_steps
 
@@ -775,37 +806,89 @@ export async function handleGroupChatEvent(
       }
     }
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err)
-    ctx.logger.warn('Social Agent LLM 执行失败，已静默降级', {
+    let errMsg = err instanceof Error ? err.message : String(err)
+    ctx.logger.warn('Social Agent LLM 执行失败', {
       conversationId,
       channel: activeChannel,
       askMode: isAskMode,
       modelAlias: activeModelAlias ?? '(default)',
       error: errMsg,
     })
-    if (isAskMode) {
-      await session
-        .reply('深度思考超时或模型暂时不可用，请稍后再试或检查 /问 深度思考模型配置。')
-        .catch(() => false)
+
+    // /ask 深度思考自动降级自愈：
+    // 若首次调用因上游不支持 reasoning_effort / 工具组合 / 别名异常而快速失败（耗时 < 16s），
+    // 自动降级为不带 reasoning_effort 与工具的常规 Flash 直答重试一次，避免无谓失败。
+    const elapsedMs = Date.now() - startedAt
+    const chatAlias = ctx.config.model_alias.trim() || undefined
+    const isModelMissingErr = /not found|unknown model|no model|alias|不存在|未找到/i.test(errMsg)
+    const fallbackModel = isModelMissingErr && activeModelAlias !== chatAlias ? chatAlias : activeModelAlias
+    const canFallbackRetry =
+      isAskMode &&
+      elapsedMs < 16_000 &&
+      (Boolean(activeReasoningEffort) ||
+        dynamicSelection.definitions.length > 0 ||
+        fallbackModel !== activeModelAlias)
+
+    if (canFallbackRetry) {
+      const retryTimeoutMs = Math.max(6_000, Math.min(14_000, 26_000 - elapsedMs))
+      try {
+        agentResult = await runSocialAgentLoop({
+          ctx,
+          llm,
+          conversationId,
+          messages: buildMessages(false),
+          channel: 'fast',
+          toolDefs: [],
+          externalDiscovered: null,
+          modelAlias: fallbackModel,
+          maxOutputTokens: Math.min(activeMaxTokens, 2048),
+          timeoutMs: retryTimeoutMs,
+          temperature: activeTemperature,
+          askMode: true,
+          maxSteps: 1,
+          deadlineMs: Date.now() + retryTimeoutMs,
+          now,
+          fetchImpl: opts.fetchImpl,
+          random: opts.random,
+        })
+        activeChannel = 'fast'
+        candidateToolCount = 0
+      } catch (retryErr) {
+        errMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+        ctx.logger.warn('/ask 降级直答重试仍失败', {
+          conversationId,
+          modelAlias: fallbackModel ?? '(default)',
+          error: errMsg,
+        })
+      }
     }
-    const bg = runPostPersist(ctx, session, state, mmState, settings, {
-      now,
-      stateDirty,
-      mmDirty,
-      shouldExtractMemory: decision.recordContext,
-      statsDelta,
-    })
-    await scheduleBackground(ctx, bg, opts.awaitBackground)
-    return {
-      replied: false,
-      reason: 'llm-error',
-      score: decision.score,
-      replyStyle: 'none',
-      visionUsed,
-      channel: activeChannel,
-      escalated,
-      candidateToolCount,
-      modelAlias: activeModelAlias,
+
+    if (!agentResult) {
+      if (isAskMode) {
+        const safeReason = summarizeSafeAskError(errMsg)
+        await session
+          .reply(`深度思考暂时失败：${safeReason}。`)
+          .catch(() => false)
+      }
+      const bg = runPostPersist(ctx, session, state, mmState, settings, {
+        now,
+        stateDirty,
+        mmDirty,
+        shouldExtractMemory: decision.recordContext,
+        statsDelta,
+      })
+      await scheduleBackground(ctx, bg, opts.awaitBackground)
+      return {
+        replied: false,
+        reason: 'llm-error',
+        score: decision.score,
+        replyStyle: 'none',
+        visionUsed,
+        channel: activeChannel,
+        escalated,
+        candidateToolCount,
+        modelAlias: activeModelAlias,
+      }
     }
   }
 

@@ -220,6 +220,12 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
     const remainingMs = deadline - Date.now()
     if (remainingMs < 2_500) break
 
+    // 剩余时间较紧时自动降级思考深度，避免工具轮次叠加思考直接撞穿 20~30s 硬超时
+    const stepReasoningField =
+      input.reasoningEffort && remainingMs >= 9_000
+        ? { reasoning_effort: input.reasoningEffort }
+        : {}
+
     const res = await llm.chat({
       model,
       messages: history,
@@ -228,7 +234,7 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
       temperature: effectiveTemp,
       max_tokens: Math.max(effectiveMaxTokens, 260),
       timeout_ms: Math.min(effectiveTimeoutMs, remainingMs),
-      ...reasoningField,
+      ...stepReasoningField,
     })
     usage.runs += 1
     usage.inputTokens += res.usage?.input_tokens ?? 0
@@ -403,13 +409,13 @@ export async function runSocialAgentLoop(input: AgentLoopInput): Promise<AgentLo
     },
   ]
   const finalTimeout = Math.max(4_000, Math.min(effectiveTimeoutMs, deadline - Date.now() + 4_000))
+  // 收尾阶段时间紧迫，不再附带高强度思考参数，确保把已有查询结果快速总结返回
   const finalRes = await llm.chat({
     model,
     messages: finalMessages,
     temperature: effectiveTemp,
     max_tokens: effectiveMaxTokens,
     timeout_ms: finalTimeout,
-    ...reasoningField,
   })
   usage.runs += 1
   usage.inputTokens += finalRes.usage?.input_tokens ?? 0

@@ -286,23 +286,50 @@ describe('Persona optimization (custom + style distillation only) & /ask Flash m
     expect(String(statusSession.replies[0])).toContain('深度问答（/问）：正常（gemini-flash · 复用对话模型 / 思考深度:high）')
   })
 
-  it('replies with a clear fallback hint instead of staying silent when /ask model call fails', async () => {
+  it('auto-falls back cleanly when /ask reasoning_effort fails, and surfaces safe diagnostic reason if retry also fails', async () => {
     const db = createSqliteTestDB()
-    const { llm } = makeLlm({
+
+    // 1. 首次带 reasoning_effort=high 报错（如上游 400 不支持参数）-> 自动降级去掉 reasoning_effort 与工具后成功回复
+    let attempt = 0
+    const { llm: recoverLlm, seen: recoverSeen } = makeLlm({
+      onChat: async (req) => {
+        attempt += 1
+        if (attempt === 1) {
+          expect(req.reasoning_effort).toBe('high')
+          throw new Error('HTTP 400: unsupported parameter reasoning_effort')
+        }
+        expect(req.reasoning_effort).toBeUndefined()
+        expect(req.tools).toBeUndefined()
+        return { text: '迈腾200万辆纪念款搭载1.4T/2.0T动力，配备矩阵大灯与IQ.Drive智驾。' }
+      },
+    })
+    const recoverSession = await runCommand(plugin, 'ask', '详细罗列一下迈腾200w纪念款属性规格', {
+      session: { scene: 'group', targetId: 'grp-recover', userId: 'u-r' },
+      ctx: {
+        config: { ...defaultConfig, model_alias: 'gemini-flash' },
+        db,
+        services: { llm: recoverLlm },
+      },
+    })
+    expect(recoverSeen).toHaveLength(2)
+    expect(recoverSession.replies).toEqual(['迈腾200万辆纪念款搭载1.4T/2.0T动力，配备矩阵大灯与IQ.Drive智驾。'])
+
+    // 2. 两次均超时失败 -> 回复包含安全脱敏的诊断原因，便于定位配置问题
+    const { llm: failLlm } = makeLlm({
       onChat: async () => {
-        throw new Error('upstream timeout')
+        throw new Error('upstream timeout after 20000ms')
       },
     })
     const ctxOpts = {
       config: { ...defaultConfig, ask_model_alias: 'gemini-flash' },
       db,
-      services: { llm },
+      services: { llm: failLlm },
     }
     const askSession = await runCommand(plugin, 'ask', '证明哥德巴赫猜想', {
       session: { scene: 'group', targetId: 'grp-err', userId: 'u-err' },
       ctx: ctxOpts,
     })
-    expect(String(askSession.replies[0])).toContain('深度思考超时或模型暂时不可用')
+    expect(String(askSession.replies[0])).toContain('深度思考暂时失败：上游模型响应超时')
 
     // 无自定义人格 + 开启群聊蒸馏时的精简系统提示词检查
     const prompt = buildSocialSystemPrompt(resolvePersona(defaultConfig, null), [], '团子', {
